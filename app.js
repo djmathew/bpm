@@ -99,7 +99,7 @@
     } catch (e) {
       mic = null;
       btn.disabled = false; btn.textContent = 'Start listening';
-      if (e && e.code === 'denied') { micUnavailable(); setMode('tap'); return; }
+      if (e && e.code === 'denied') { micUnavailable(e.message); return; }
       $('micNote').textContent = (e && e.message) || 'The microphone could not start.';
       $('micNote').hidden = false;
       return;
@@ -120,6 +120,12 @@
 
   function tickListen() {
     if (!live) return;
+    const d = $('micDiag'); d.hidden = false; d.textContent = 'Mic: ' + mic.diagnostics();
+    if (!mic.receiving && performance.now() - t0 > 3000) {
+      setReading({ source: 'listen', sourceLabel: 'Listening', pill: 'listening',
+        text: 'No sound is reaching the app. Stop, then Start again. If it keeps happening, screenshot the Mic line below.', stability: 0 });
+      return;
+    }
     const u = live.update((performance.now() - t0) / 1000);
     const secs = Math.round(u.listened);
     if (!u.bpm) {
@@ -167,11 +173,13 @@
 
   $('listenBtn').onclick = () => (mic ? stopListening('Stopped.') : startListening());
 
-  function micUnavailable() {
+  function micUnavailable(msg) {
     const btn = $('listenBtn');
-    btn.disabled = true; btn.textContent = 'Mic not available here';
-    $('micNote').textContent = 'Live listening needs the installed app or a normal browser tab. Tap and Track file work here.';
+    btn.disabled = !!msg ? false : true;
+    btn.textContent = msg ? 'Try again' : 'Mic not available here';
+    $('micNote').textContent = msg || 'Live listening is blocked inside claude.ai. Open https://djmathew.github.io/bpm/ for the mic. Tap and Track file work here.';
     $('micNote').hidden = false;
+    if (!msg) setMode('tap');
   }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && mic) stopListening('Paused because the app went to the background. Tap Start to listen again.');
@@ -290,5 +298,8 @@
   };
 
   renderChips(); renderSaved(); renderReadout(); setMode('listen');
-  P.micStatus().then((st) => { if (st === 'unavailable') { micUnavailable(); setMode('tap'); } });
+  P.micStatus().then((st) => {
+    if (st === 'unavailable') micUnavailable();
+    else if (st === 'denied') micUnavailable('The microphone is blocked for this page. On iPhone: Settings > Apps > Safari > Microphone > Ask or Allow, then reload this page.');
+  });
 })();

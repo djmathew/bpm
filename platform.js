@@ -35,55 +35,77 @@
     }
     registerProcessor('mic-tap', MicTap);`;
 
+  // Resolves when p settles or after ms, whichever is first (Safari can leave resume() pending forever).
+  function within(p, ms) {
+    return Promise.race([Promise.resolve(p).catch(() => {}), new Promise((r) => setTimeout(r, ms))]);
+  }
+
   async function startMic(onSamples) {
-    // Must be called straight from a tap: create and resume the context before any await.
-    const ac = audioContext();
-    const resumed = ac.resume();
+    // Unlock audio inside the tap, before any await (iOS needs the gesture).
+    within(audioContext().resume(), 500);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw { code: 'no-mic', message: 'This browser does not allow microphone access here.' };
     }
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
     } catch (e) {
       const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
       throw {
         code: denied ? 'denied' : 'no-mic',
         message: denied
-          ? 'Microphone access was blocked. Allow the mic for this page in your browser settings, or use the hosted app.'
+          ? 'Microphone access was blocked. On iPhone: Settings > Apps > Safari > Microphone > Ask or Allow, then reload.'
           : 'No microphone was found.',
       };
     }
-    await resumed;
+    // iOS switches its audio session when the mic opens; a context made before that can stay
+    // silent or "interrupted". Start a fresh one now that the mic is live.
+    try { if (ctx) await within(ctx.close(), 500); } catch (_) {}
+    ctx = null;
+    const ac = audioContext();
+    await within(ac.resume(), 1500);
+    ac.onstatechange = () => { if (ac.state !== 'running' && ac.state !== 'closed') ac.resume().catch(() => {}); };
+
+    const diag = { path: '', chunks: 0 };
+    const feed = (x) => { diag.chunks++; onSamples(x); };
     const src = ac.createMediaStreamSource(stream);
+    const mute = ac.createGain(); mute.gain.value = 0;
+    mute.connect(ac.destination);
     let node = null, legacy = null;
     try {
       const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
-      await ac.audioWorklet.addModule(url);
+      await within(ac.audioWorklet.addModule(url).then(() => (diag.path = 'worklet')), 3000);
+      if (diag.path !== 'worklet') throw new Error('worklet timeout');
       node = new AudioWorkletNode(ac, 'mic-tap');
-      node.port.onmessage = (e) => onSamples(e.data);
+      node.port.onmessage = (e) => feed(e.data);
       src.connect(node);
-      // Some browsers only pull a worklet that reaches the output; keep it silent.
-      const mute = ac.createGain(); mute.gain.value = 0;
-      node.connect(mute).connect(ac.destination);
+      node.connect(mute);
     } catch (_) {
+      diag.path = 'script';
       legacy = ac.createScriptProcessor(2048, 1, 1);
-      legacy.onaudioprocess = (e) => onSamples(e.inputBuffer.getChannelData(0).slice(0));
+      legacy.onaudioprocess = (e) => feed(e.inputBuffer.getChannelData(0).slice(0));
       src.connect(legacy);
-      const mute = ac.createGain(); mute.gain.value = 0;
-      legacy.connect(mute).connect(ac.destination);
+      legacy.connect(mute);
     }
     const track = stream.getAudioTracks()[0];
     const settings = track && track.getSettings ? track.getSettings() : {};
     return {
       sampleRate: ac.sampleRate,
       settings,
+      // Short status for the screen, e.g. "worklet · 48 kHz · running · 120 blocks · mic live".
+      diagnostics() {
+        const t = stream.getAudioTracks()[0];
+        return [diag.path, Math.round(ac.sampleRate / 100) / 10 + ' kHz', ac.state, diag.chunks + ' blocks',
+          t ? (t.readyState === 'live' ? (t.muted ? 'mic muted' : 'mic live') : 'mic ' + t.readyState) : 'no track'].join(' \u00b7 ');
+      },
+      get receiving() { return diag.chunks > 0; },
       stop() {
         try { src.disconnect(); } catch (_) {}
         if (node) { node.port.onmessage = null; try { node.disconnect(); } catch (_) {} }
         if (legacy) { legacy.onaudioprocess = null; try { legacy.disconnect(); } catch (_) {} }
+        ac.onstatechange = null;
         stream.getTracks().forEach((t) => t.stop());
       },
     };
@@ -145,7 +167,7 @@
     } catch (_) {}
     try {
       const p = await navigator.permissions.query({ name: 'microphone' });
-      if (p.state === 'denied') return 'unavailable';
+      if (p.state === 'denied') return 'denied';
       return p.state === 'granted' ? 'granted' : 'ask';
     } catch (_) { return 'ask'; }
   }
